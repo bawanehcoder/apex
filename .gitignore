@@ -1,0 +1,20 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+
+.env*.local
+.DS_Store
+
+*.tsbuildinfo
+next-env.d.ts
+
+# local backups / archives
+*.zip
+
+# local editor / agent state
+.claude/
+.agents/
+.vscode/
+.idea/
