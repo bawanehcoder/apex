@@ -1,11 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getFundingRates, getKlinesBatch, getOIBatch, getSymbols, getTickers24h } from '@/lib/api';
-import { computeTA, scoreSymbol } from '@/lib/scoring';
+import { getFundingRates, getKlines, getKlinesBatch, getOIBatch, getSymbols, getTickers24h } from '@/lib/api';
+import { computeTA, ema, scoreSymbol } from '@/lib/scoring';
 import {
   checkTradeOutcome,
   closeTrade,
+  inRetrackCooldown,
+  openCount,
   processOpenTrades,
   tradeFromSignal,
   trimTrades,
@@ -19,6 +21,9 @@ import {
   type WSStatus,
 } from '@/lib/ws';
 import { fetchAdvice, signalToPayload } from '@/lib/advice';
+import { loadWeightMult } from '@/lib/weights';
+import { evaluateBreaker } from '@/lib/breaker';
+import { logReturns, pearson } from '@/lib/correlation';
 import type {
   AdviceEntry,
   BinanceTicker,
@@ -35,8 +40,14 @@ const CTX_TTL_MS = 60 * 60 * 1000;
 const RESCORE_DEBOUNCE_MS = 500;           // batch dirty rescores
 const CANDIDATE_REFRESH_MS = 5 * 60 * 1000; // re-evaluate kline subs periodically
 const ADVICE_FRESH_MS = 5 * 60 * 1000;      // don't re-fetch advice within this window
+const MACRO_REFRESH_MS = 15 * 60 * 1000;    // BTC 1h trend — re-check every 15 min
+const MTF_REFRESH_MS = 15 * 60 * 1000;      // per-symbol 1h trend — re-check every 15 min
+
+type MacroDir = 'up' | 'down' | null;
 
 export type LiveState = 'off' | 'connecting' | 'scan' | 'on' | 'err';
+
+export interface SparklineSample { t: number; fr: number; oi: number }
 
 export interface ScannerState {
   running: boolean;
@@ -52,6 +63,8 @@ export interface ScannerState {
   toasts: ToastMsg[];
   lastUpdateAt: number | null;
   advice: Record<string, AdviceEntry>;
+  /** Ring-buffered funding + OI history per symbol (last ~30 samples). */
+  history: Record<string, SparklineSample[]>;
 }
 
 export interface ScannerActions {
@@ -109,6 +122,7 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
   const [lastUpdateAt, setLastUpdateAt] = useState<number | null>(null);
   const [advice, setAdvice] = useState<Record<string, AdviceEntry>>({});
+  const [history, setHistory] = useState<Record<string, SparklineSample[]>>({});
 
   // Live data mirrors — mutable refs updated by WS; read during rescore.
   const allSymbolsRef = useRef<string[]>([]);
@@ -129,9 +143,18 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
   const streamRef = useRef<BinanceStream | null>(null);
   const oiTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const candidateTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const macroTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const rescoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyRef = useRef<Set<string>>(new Set());
   const toastIdRef = useRef(0);
+  const macroDirRef = useRef<MacroDir>(null); // BTC 1h trend direction
+  // Per-symbol 1h trend cache for the multi-timeframe filter.
+  const mtfTrendRef = useRef<Record<string, MacroDir>>({});
+  const mtfTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Weight multipliers from Edge Report — loaded once on mount.
+  const weightMultRef = useRef(loadWeightMult());
+  const historyRef = useRef<Record<string, SparklineSample[]>>({});
+  const SPARK_CAP = 30; // ring-buffer length — ~22 minutes of 45s OI samples
 
   useEffect(() => { controlsRef.current = controls; }, [controls]);
   useEffect(() => { watchRef.current = watchSet; }, [watchSet]);
@@ -246,6 +269,7 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
         sym, ticker: t, funding: fundingRef.current, oiNow,
         prevOI: prev, ta, minVolUSD,
         ctx: ctxRef.current[sym],
+        weightMult: weightMultRef.current,
       });
       ctxRef.current[sym] = nextCtx;
       if (signal) {
@@ -286,13 +310,49 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
       autoMode === 'off' ? []
       : autoMode === 'god' ? god
       : qualified.filter((d) => d.tier === 'GOD' || d.tier === 'ELITE');
+    // Circuit breaker — if today's realised R is below threshold, no new auto-tracks.
+    const breakerTripped = evaluateBreaker(tradesRef.current, controlsRef.current.breakerR);
     let next = tradesRef.current;
-    for (const d of autoPool) {
-      const t = tradeFromSignal(next, d, true);
-      if (t) {
-        next = [...next, t];
-        const symShort = d.sym.replace('USDT', '');
-        pushToast(`Auto-track · ${symShort} [${d.tier}]`, 'ok');
+    if (!breakerTripped) {
+      const cooldownMs = Math.max(0, controlsRef.current.retrackMin) * 60_000;
+      const maxOpen = Math.max(1, controlsRef.current.maxOpen);
+      const useMacro = controlsRef.current.useMacroFilter;
+      const macro = macroDirRef.current;
+      for (const d of autoPool) {
+        if (openCount(next) >= maxOpen) break;
+        if (inRetrackCooldown(next, d.sym, cooldownMs)) continue;
+        // Macro filter: in an uptrend (BTC > 1h EMA-50) block shorts; in
+        // downtrend block longs. Applies to alts — for alts, BTC is the tide.
+        if (useMacro && macro) {
+          if (macro === 'up' && d.dir === 'short') continue;
+          if (macro === 'down' && d.dir === 'long') continue;
+        }
+        // Multi-timeframe filter: symbol's own 1h trend must match.
+        if (controlsRef.current.useMtfFilter) {
+          const mtf = mtfTrendRef.current[d.sym];
+          if (mtf === 'up' && d.dir === 'short') continue;
+          if (mtf === 'down' && d.dir === 'long') continue;
+        }
+        // Correlation gate — block if highly correlated with an already-open
+        // trade in the same direction (concentrated exposure).
+        if (controlsRef.current.useCorrelationGate) {
+          const threshold = controlsRef.current.correlationThreshold;
+          const newRet = logReturns((klinesRef.current[d.sym] ?? []).map((k) => k.c), 20);
+          const openSameDir = next.filter((o) => o.status === 'open' && o.dir === d.dir);
+          let blocked = false;
+          for (const o of openSameDir) {
+            const openRet = logReturns((klinesRef.current[o.sym] ?? []).map((k) => k.c), 20);
+            if (openRet.length < 10 || newRet.length < 10) continue;
+            if (Math.abs(pearson(newRet, openRet)) >= threshold) { blocked = true; break; }
+          }
+          if (blocked) continue;
+        }
+        const t = tradeFromSignal(next, d, true, { stopPct: controlsRef.current.stopPct, targetR: controlsRef.current.targetR, trailingPct: controlsRef.current.trailingPct });
+        if (t) {
+          next = [...next, t];
+          const symShort = d.sym.replace('USDT', '');
+          pushToast(`Auto-track · ${symShort} [${d.tier}]`, 'ok');
+        }
       }
     }
     if (next !== tradesRef.current) saveTradesRef(next);
@@ -338,6 +398,44 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     streamRef.current?.setKlineSymbols(candidates);
   }, [computeCandidates]);
 
+  // ── Macro-trend filter (BTC 1h EMA-50) ─────────────────
+  const refreshMacro = useCallback(async () => {
+    try {
+      const btc = await getKlines('BTCUSDT', '1h', 100);
+      if (!btc.length) return;
+      const closes = btc.map((k) => k.c);
+      const e50 = ema(closes, 50);
+      const last = closes[closes.length - 1];
+      macroDirRef.current = last > e50 ? 'up' : 'down';
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('Macro (BTC 1h) fetch failed', err);
+    }
+  }, []);
+
+  // ── Per-symbol 1h trend for the multi-timeframe filter ─
+  // Fetch 1h klines for the current candidate set (same symbols the scanner
+  // actually considers), compute EMA-50, cache direction. Keeps the request
+  // budget contained — we only refresh the candidates, not all 500+ symbols.
+  const refreshMtfTrends = useCallback(async () => {
+    if (!controlsRef.current.useMtfFilter) return;
+    const syms = [...scoresRef.current.keys()].slice(0, 80); // cap call volume
+    if (!syms.length) return;
+    try {
+      const batch = await getKlinesBatch(syms, '1h', 100);
+      for (const [sym, kl] of Object.entries(batch)) {
+        if (!kl || kl.length < 51) continue;
+        const closes = kl.map((k) => k.c);
+        const e50 = ema(closes, 50);
+        const last = closes[closes.length - 1];
+        mtfTrendRef.current[sym] = last > e50 ? 'up' : 'down';
+      }
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('MTF 1h batch failed', err);
+    }
+  }, []);
+
   // ── OI polling ─────────────────────────────────────────
   const pollOI = useCallback(async () => {
     if (!runningRef.current) return;
@@ -348,10 +446,35 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
       // Mark everything with a ticker as dirty — OI changed, rescore all.
       for (const sym of Object.keys(tickersRef.current)) dirtyRef.current.add(sym);
       scheduleRescore();
+
+      // Ring-buffer funding + OI history for sparklines. Only for symbols
+      // that scored high enough to render a card (keeps the buffer small).
+      const now = Date.now();
+      for (const sym of scoresRef.current.keys()) {
+        const frNow = fundingRef.current[sym] ?? 0;
+        const oiNow = oi[sym] ?? 0;
+        const buf = historyRef.current[sym] ?? [];
+        buf.push({ t: now, fr: frNow, oi: oiNow });
+        if (buf.length > SPARK_CAP) buf.splice(0, buf.length - SPARK_CAP);
+        historyRef.current[sym] = buf;
+      }
+      setHistory({ ...historyRef.current });
+
+      // Expiry + trail sweep — rescore path doesn't run processOpenTrades,
+      // so trades that haven't hit target/stop only get reaped (and have
+      // their trailing state advanced) on this poll cycle.
+      const expireMs = Math.max(1, controlsRef.current.expireMin) * 60_000;
+      const trailPct = controlsRef.current.trailingPct;
+      const { trades: after, closed } = processOpenTrades(
+        tradesRef.current, tickersRef.current, klinesRef.current, expireMs, trailPct,
+      );
+      closed.forEach(({ trade }) => announceClose(trade));
+      if (after !== tradesRef.current) saveTradesRef(after);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error('OI poll failed', err);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scheduleRescore]);
 
   // ── trade outcome check (triggered by kline updates) ──
@@ -361,15 +484,25 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     const tk = tickersRef.current[sym];
     const lastPrice = tk ? parseFloat(tk.lastPrice) : null;
     const kls = klinesRef.current[sym];
+    const trailPct = controlsRef.current.trailingPct;
     let changed = false;
     let next = tradesRef.current;
     for (const trade of open) {
-      const outcome = checkTradeOutcome(trade, kls, lastPrice);
-      if (!outcome) continue;
-      const closed = closeTrade(trade, outcome);
-      next = next.map((x) => (x.id === closed.id ? closed : x));
-      changed = true;
-      announceClose(closed);
+      const check = checkTradeOutcome(trade, kls, lastPrice, trailPct);
+      if (check.outcome) {
+        const closed = closeTrade(
+          { ...trade, highWater: check.highWater, trailedStop: check.trailedStop },
+          check.outcome,
+        );
+        next = next.map((x) => (x.id === closed.id ? closed : x));
+        changed = true;
+        announceClose(closed);
+      } else if (check.highWater !== trade.highWater || check.trailedStop !== trade.trailedStop) {
+        // Persist trailing advance even when no outcome fired.
+        const updated = { ...trade, highWater: check.highWater, trailedStop: check.trailedStop };
+        next = next.map((x) => (x.id === updated.id ? updated : x));
+        changed = true;
+      }
     }
     if (changed) saveTradesRef(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -380,16 +513,25 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     const pnl = closed.pnlPct ?? 0;
     const rM = closed.rMult ?? 0;
     const status: TradeStatus = closed.status;
+    const profitable = rM > 0;
     if (status === 'target') {
       notify(`🎯 Target · ${symShort}`, `${pnl.toFixed(2)}% · R ${rM.toFixed(2)}`);
       pushToast(`Target hit · ${symShort} +${pnl.toFixed(1)}%`, 'ok');
       beep(1320, 0.25);
+    } else if (status === 'trail') {
+      notify(`🪃 Trail · ${symShort}`, `${pnl.toFixed(2)}% · R ${rM.toFixed(2)}`);
+      pushToast(`Trail exit · ${symShort} +${pnl.toFixed(1)}%`, 'ok');
+      beep(1100, 0.22);
     } else if (status === 'stop') {
       notify(`🛑 Stop · ${symShort}`, `${pnl.toFixed(2)}% · R ${rM.toFixed(2)}`);
       pushToast(`Stop hit · ${symShort} ${pnl.toFixed(1)}%`, 'er');
       beep(440, 0.3);
     } else {
-      pushToast(`Expired · ${symShort}`, 'in');
+      // expired — tell the user whether it booked a profit or a loss
+      pushToast(
+        `Expired · ${symShort} ${pnl >= 0 ? '+' : ''}${pnl.toFixed(1)}%`,
+        profitable ? 'ok' : 'in',
+      );
     }
   }, [pushToast]);
 
@@ -430,6 +572,7 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
         prevOI: ctxRef.current[sym]?.oi ?? null,
         ta: null, minVolUSD,
         ctx: ctxRef.current[sym],
+        weightMult: weightMultRef.current,
       });
       ctxRef.current[sym] = nextCtx;
       if (signal) scoresRef.current.set(sym, signal);
@@ -454,6 +597,7 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
           prevOI: ctxRef.current[sym]?.oi ?? null,
           ta, minVolUSD,
           ctx: ctxRef.current[sym],
+          weightMult: weightMultRef.current,
         });
         ctxRef.current[sym] = nextCtx;
         if (signal) scoresRef.current.set(sym, signal);
@@ -461,7 +605,9 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     }
 
     // Process open trades with whatever klines we have
-    const { trades: afterCheck, closed } = processOpenTrades(tradesRef.current, tickersArr, klinesRef.current);
+    const expireMs = Math.max(1, controlsRef.current.expireMin) * 60_000;
+    const trailPct = controlsRef.current.trailingPct;
+    const { trades: afterCheck, closed } = processOpenTrades(tradesRef.current, tickersArr, klinesRef.current, expireMs, trailPct);
     closed.forEach(({ trade }) => announceClose(trade));
     if (afterCheck !== tradesRef.current) saveTradesRef(afterCheck);
 
@@ -481,11 +627,33 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
       : autoMode === 'god' ? qualified.filter((d) => d.tier === 'GOD')
       : qualified.filter((d) => d.tier === 'GOD' || d.tier === 'ELITE');
     let nextTrades = tradesRef.current;
-    for (const d of autoPool) {
-      const t = tradeFromSignal(nextTrades, d, true);
-      if (t) {
-        nextTrades = [...nextTrades, t];
-        pushToast(`Auto-track · ${d.sym.replace('USDT', '')} [${d.tier}]`, 'ok');
+    const breakerTrippedInit = evaluateBreaker(tradesRef.current, controlsRef.current.breakerR);
+    if (!breakerTrippedInit) {
+      const cooldownMs = Math.max(0, controlsRef.current.retrackMin) * 60_000;
+      const maxOpenInit = Math.max(1, controlsRef.current.maxOpen);
+      const useMacro = controlsRef.current.useMacroFilter;
+      const macro = macroDirRef.current;
+      for (const d of autoPool) {
+        if (openCount(nextTrades) >= maxOpenInit) break;
+        if (inRetrackCooldown(nextTrades, d.sym, cooldownMs)) continue;
+        if (useMacro && macro) {
+          if (macro === 'up' && d.dir === 'short') continue;
+          if (macro === 'down' && d.dir === 'long') continue;
+        }
+        if (controlsRef.current.useMtfFilter) {
+          const mtf = mtfTrendRef.current[d.sym];
+          if (mtf === 'up' && d.dir === 'short') continue;
+          if (mtf === 'down' && d.dir === 'long') continue;
+        }
+        const t = tradeFromSignal(nextTrades, d, true, {
+          stopPct: controlsRef.current.stopPct,
+          targetR: controlsRef.current.targetR,
+          trailingPct: controlsRef.current.trailingPct,
+        });
+        if (t) {
+          nextTrades = [...nextTrades, t];
+          pushToast(`Auto-track · ${d.sym.replace('USDT', '')} [${d.tier}]`, 'ok');
+        }
       }
     }
     if (nextTrades !== tradesRef.current) saveTradesRef(nextTrades);
@@ -505,6 +673,9 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     setRunning(true);
 
     try {
+      // Kick off BTC macro fetch before initial load so it's available
+      // in time for the first auto-track decisions.
+      void refreshMacro();
       const candidates = await initialLoad();
 
       const stream = new BinanceStream({
@@ -548,6 +719,17 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
       candidateTimerRef.current = setInterval(() => {
         if (runningRef.current) refreshCandidateSubs();
       }, CANDIDATE_REFRESH_MS);
+
+      // Periodic BTC macro-trend refresh
+      macroTimerRef.current = setInterval(() => {
+        if (runningRef.current) void refreshMacro();
+      }, MACRO_REFRESH_MS);
+
+      // Periodic per-symbol 1h trend refresh for the MTF filter.
+      void refreshMtfTrends();
+      mtfTimerRef.current = setInterval(() => {
+        if (runningRef.current) void refreshMtfTrends();
+      }, MTF_REFRESH_MS);
     } catch (err) {
       runningRef.current = false;
       setRunning(false);
@@ -557,7 +739,7 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
       // eslint-disable-next-line no-console
       console.error(err);
     }
-  }, [checkTradeForSymbol, initialLoad, pollOI, pushToast, refreshCandidateSubs, scheduleRescore]);
+  }, [checkTradeForSymbol, initialLoad, pollOI, pushToast, refreshCandidateSubs, refreshMacro, refreshMtfTrends, scheduleRescore]);
 
   const stop = useCallback(() => {
     runningRef.current = false;
@@ -568,6 +750,8 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     }
     if (oiTimerRef.current) { clearInterval(oiTimerRef.current); oiTimerRef.current = null; }
     if (candidateTimerRef.current) { clearInterval(candidateTimerRef.current); candidateTimerRef.current = null; }
+    if (macroTimerRef.current) { clearInterval(macroTimerRef.current); macroTimerRef.current = null; }
+    if (mtfTimerRef.current) { clearInterval(mtfTimerRef.current); mtfTimerRef.current = null; }
     if (rescoreTimerRef.current) { clearTimeout(rescoreTimerRef.current); rescoreTimerRef.current = null; }
     setLive('off');
     setLiveText('Standby');
@@ -577,7 +761,11 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
 
   // ── trade actions ──────────────────────────────────────
   const openTradeManual = useCallback((d: Signal): Trade | null => {
-    const t = tradeFromSignal(tradesRef.current, d, false);
+    const t = tradeFromSignal(tradesRef.current, d, false, {
+      stopPct: controlsRef.current.stopPct,
+      targetR: controlsRef.current.targetR,
+      trailingPct: controlsRef.current.trailingPct,
+    });
     if (t) saveTradesRef([...tradesRef.current, t]);
     return t;
   }, [saveTradesRef]);
@@ -601,6 +789,8 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     if (streamRef.current) streamRef.current.stop();
     if (oiTimerRef.current) clearInterval(oiTimerRef.current);
     if (candidateTimerRef.current) clearInterval(candidateTimerRef.current);
+    if (macroTimerRef.current) clearInterval(macroTimerRef.current);
+    if (mtfTimerRef.current) clearInterval(mtfTimerRef.current);
     if (rescoreTimerRef.current) clearTimeout(rescoreTimerRef.current);
   }, []);
 
@@ -618,6 +808,7 @@ export function useScanner(controls: ScannerControls, watchSet: Set<string>): Sc
     toasts,
     lastUpdateAt,
     advice,
+    history,
     start,
     stop,
     pushToast,

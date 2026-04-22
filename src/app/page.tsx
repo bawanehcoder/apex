@@ -1,16 +1,21 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AppNav } from '@/components/AppNav';
 import { Controls } from '@/components/Controls';
 import { Masthead } from '@/components/Masthead';
+import { SettingsModal } from '@/components/SettingsModal';
+import { ShortcutsOverlay } from '@/components/ShortcutsOverlay';
 import { SignalColumn } from '@/components/SignalColumn';
 import { SignalModal } from '@/components/SignalModal';
+import { TradePostMortem } from '@/components/TradePostMortem';
 import { TradesSidebar } from '@/components/TradesSidebar';
+import { useShortcuts } from '@/hooks/useShortcuts';
 import { useScanner } from '@/hooks/useScanner';
 import { useTheme } from '@/hooks/useTheme';
 import { ensureNotifPermission, primeAudio } from '@/lib/notifications';
 import { KEYS, loadJSON, loadString, saveJSON, saveString } from '@/lib/storage';
-import type { AutoTrackTier, FilterKind, ScannerControls, Signal } from '@/lib/types';
+import type { AutoTrackTier, FilterKind, ScannerControls, Signal, Trade } from '@/lib/types';
 
 const DEFAULT_CONTROLS: ScannerControls = {
   interval: 45,
@@ -20,6 +25,19 @@ const DEFAULT_CONTROLS: ScannerControls = {
   search: '',
   sort: 'score',
   autoTrack: 'elite',
+  stopPct: 1,        // 1% hard stop
+  targetR: 10,       // 10× stop distance = 10% target
+  trailingPct: 1,    // 1% trailing band — locks in profit as price runs
+  expireMin: 60,
+  retrackMin: 30,
+  maxOpen: 5,
+  useMacroFilter: true,
+  minLiquidityK: 500, // ignored on futures, used on alpha
+  breakerR: -5,
+  useMtfFilter: true,
+  useCorrelationGate: true,
+  correlationThreshold: 0.7,
+  alphaStrategy: 'confluence', // unused on the futures page — kept for type compatibility
 };
 
 export default function Page() {
@@ -31,21 +49,56 @@ export default function Page() {
   const [modalSym, setModalSym] = useState<string | null>(null);
   const [tradesOpen, setTradesOpen] = useState(false);
   const [notifEnabled, setNotifEnabled] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [postMortem, setPostMortem] = useState<Trade | null>(null);
 
   // Hydrate watchlist + notif pref + auto-track pref from localStorage (client-only)
   useEffect(() => {
     setWatch(new Set(loadJSON<string[]>(KEYS.WATCH, [])));
     setNotifEnabled(loadString(KEYS.NOTIF, '0') === '1');
     const saved = loadString(KEYS.AUTO_TRACK, '');
-    if (saved === 'off' || saved === 'god' || saved === 'elite') {
-      setControls((prev) => ({ ...prev, autoTrack: saved as AutoTrackTier }));
-    }
+    const stopPct = parseFloat(loadString(KEYS.TRADE_STOP_PCT, '')) || null;
+    const targetR = parseFloat(loadString(KEYS.TRADE_TARGET_R, '')) || null;
+    const trailingPctRaw = loadString(KEYS.TRADE_TRAILING_PCT, '');
+    const trailingPct = trailingPctRaw === '' ? null : parseFloat(trailingPctRaw);
+    const expireMin = parseInt(loadString(KEYS.TRADE_EXPIRE_MIN, '')) || null;
+    const retrackRaw = loadString(KEYS.TRADE_RETRACK_MIN, '');
+    const retrackMin = retrackRaw === '' ? null : parseInt(retrackRaw);
+    const maxOpenRaw = loadString(KEYS.TRADE_MAX_OPEN, '');
+    const maxOpen = maxOpenRaw === '' ? null : parseInt(maxOpenRaw);
+    const macroRaw = loadString(KEYS.TRADE_MACRO_FILTER, '');
+    const useMacroFilter = macroRaw === '1' ? true : macroRaw === '0' ? false : null;
+    const intervalRaw = parseInt(loadString(KEYS.FUTURES_INTERVAL, ''));
+    const interval = Number.isFinite(intervalRaw) && intervalRaw > 0 ? intervalRaw : null;
+    setControls((prev) => ({
+      ...prev,
+      ...(saved === 'off' || saved === 'god' || saved === 'elite' ? { autoTrack: saved as AutoTrackTier } : {}),
+      ...(stopPct ? { stopPct } : {}),
+      ...(targetR ? { targetR } : {}),
+      ...(trailingPct != null && !Number.isNaN(trailingPct) ? { trailingPct } : {}),
+      ...(expireMin ? { expireMin } : {}),
+      ...(retrackMin != null && !Number.isNaN(retrackMin) ? { retrackMin } : {}),
+      ...(maxOpen != null && !Number.isNaN(maxOpen) ? { maxOpen } : {}),
+      ...(useMacroFilter != null ? { useMacroFilter } : {}),
+      ...(interval ? { interval } : {}),
+    }));
   }, []);
 
   // Persist auto-track whenever it changes
   useEffect(() => {
     saveString(KEYS.AUTO_TRACK, controls.autoTrack);
   }, [controls.autoTrack]);
+
+  // Persist trade params
+  useEffect(() => { saveString(KEYS.TRADE_STOP_PCT, String(controls.stopPct)); }, [controls.stopPct]);
+  useEffect(() => { saveString(KEYS.TRADE_TARGET_R, String(controls.targetR)); }, [controls.targetR]);
+  useEffect(() => { saveString(KEYS.TRADE_TRAILING_PCT, String(controls.trailingPct)); }, [controls.trailingPct]);
+  useEffect(() => { saveString(KEYS.TRADE_EXPIRE_MIN, String(controls.expireMin)); }, [controls.expireMin]);
+  useEffect(() => { saveString(KEYS.TRADE_RETRACK_MIN, String(controls.retrackMin)); }, [controls.retrackMin]);
+  useEffect(() => { saveString(KEYS.TRADE_MAX_OPEN, String(controls.maxOpen)); }, [controls.maxOpen]);
+  useEffect(() => { saveString(KEYS.TRADE_MACRO_FILTER, controls.useMacroFilter ? '1' : '0'); }, [controls.useMacroFilter]);
+  useEffect(() => { saveString(KEYS.FUTURES_INTERVAL, String(controls.interval)); }, [controls.interval]);
 
   const watchSaveRef = useCallback((next: Set<string>) => {
     setWatch(next);
@@ -63,7 +116,7 @@ export default function Page() {
   const {
     running, live, liveText, progress, progressText,
     signals, scannedCount, eliteCount, squeezeCount, trades, toasts, lastUpdateAt,
-    advice, start, stop, pushToast, openTradeManual, cancelTrade, clearClosedTrades, requestAdvice,
+    advice, history, start, stop, pushToast, openTradeManual, cancelTrade, clearClosedTrades, requestAdvice,
   } = scanner;
 
   // Apply filter + search + sort when rendering
@@ -100,6 +153,17 @@ export default function Page() {
     primeAudio();
     start();
   }, [start]);
+
+  useShortcuts({
+    toggleStartStop: () => { if (running) stop(); else handleStart(); },
+    focusSearch: () => {
+      const el = document.querySelector<HTMLInputElement>('.controls input[type="text"]');
+      el?.focus();
+      el?.select();
+    },
+    openTrades: () => setTradesOpen(true),
+    showHelp: () => setHelpOpen(true),
+  });
 
   const handleToggleNotif = useCallback(async () => {
     if (notifEnabled) {
@@ -162,6 +226,7 @@ export default function Page() {
 
   return (
     <div className="app">
+      <AppNav />
       <Masthead
         scanned={scannedCount}
         longCount={signals.long.length}
@@ -194,11 +259,22 @@ export default function Page() {
         setFilter={setFilter}
         onStart={handleStart}
         onStop={stop}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        controls={controls}
+        setControls={setControls}
+        onClose={() => setSettingsOpen(false)}
+        intervalLabel="OI Refresh (s)"
+        intervalTitle="Open Interest poll interval (the only non-streaming futures endpoint)."
+        showMacroFilter
       />
 
       <div className="info-bar">
         <div className="info-note">
-          <b>مستثنى:</b> BTC · ETH · BNB · SOL · XRP — البيانات من Binance Futures · TA = 15m klines
+          <b>Excluded:</b> BTC · ETH · BNB · SOL · XRP — data from Binance Futures · TA = 15m klines
         </div>
         <div className="scan-progress-text">{progressText}</div>
       </div>
@@ -218,6 +294,7 @@ export default function Page() {
               onTrack={handleTrack}
               onOpenTrades={() => setTradesOpen(true)}
               advice={advice}
+              history={history}
               onRequestAdvice={requestAdvice}
             />
           )}
@@ -234,6 +311,7 @@ export default function Page() {
               onTrack={handleTrack}
               onOpenTrades={() => setTradesOpen(true)}
               advice={advice}
+              history={history}
               onRequestAdvice={requestAdvice}
             />
           )}
@@ -245,6 +323,7 @@ export default function Page() {
           onClose={() => setTradesOpen(false)}
           onCancel={cancelTrade}
           onClearClosed={clearClosedTrades}
+          onOpenPostMortem={setPostMortem}
         />
       </div>
 
@@ -255,6 +334,9 @@ export default function Page() {
           watched={watch.has(activeSignal.sym)}
           openTrade={trades.find((t) => t.sym === activeSignal.sym && t.status === 'open') ?? null}
           advice={advice[activeSignal.sym]}
+          stopPct={controls.stopPct}
+          targetR={controls.targetR}
+          trailingPct={controls.trailingPct}
           onClose={closeSignalModal}
           onToggleWatch={toggleWatch}
           onTrack={handleTrack}
@@ -270,6 +352,9 @@ export default function Page() {
           </div>
         ))}
       </div>
+
+      <ShortcutsOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
+      <TradePostMortem trade={postMortem} onClose={() => setPostMortem(null)} />
     </div>
   );
 }

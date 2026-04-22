@@ -91,6 +91,21 @@ export async function getOIBatch(syms: string[]): Promise<Record<string, number>
 // Binance kline tuple: [openTime, o, h, l, c, v, closeTime, quoteVol, trades, takerBuyBase, takerBuyQuote, ignore]
 type KlineTuple = [number, string, string, string, string, string, ...unknown[]];
 
+/**
+ * Fetch klines for a single symbol. Used for the BTC macro-trend filter
+ * without pulling in the batched helper's chunking overhead.
+ */
+export async function getKlines(
+  symbol: string,
+  interval: string = '15m',
+  limit: number = 60
+): Promise<Kline[]> {
+  const d = await api<KlineTuple[]>(`/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+  return d.map((c): Kline => ({
+    t: +c[0], o: +c[1], h: +c[2], l: +c[3], c: +c[4], v: +c[5],
+  }));
+}
+
 export async function getKlinesBatch(
   syms: string[],
   interval: string = '15m',

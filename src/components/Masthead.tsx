@@ -19,6 +19,14 @@ interface Props {
   onToggleTheme: () => void;
   onToggleNotif: () => void;
   onOpenTrades: () => void;
+  /** Override brand tagline ("Futures Scanner" by default). */
+  brandTag?: string;
+  /** Override brand-mark characters ("AH" by default). */
+  brandMark?: string;
+  /** Override 5th stat's label (default "Squeeze"). Alpha uses "Fresh". */
+  fifthStatLabel?: string;
+  /** Hide the SHORT stat cell — used by Alpha (spot-only, no shorts). */
+  hideShortStat?: boolean;
 }
 
 function SunIcon() {
@@ -39,25 +47,27 @@ function MoonIcon() {
 
 export function Masthead(p: Props) {
   const timerText = p.lastUpdateAt
-    ? `${new Date(p.lastUpdateAt).toLocaleTimeString('ar-SA')} · ${p.lastScanCount} signals`
-    : 'في الانتظار';
+    ? `${new Date(p.lastUpdateAt).toLocaleTimeString('en-US')} · ${p.lastScanCount} signals`
+    : 'Idle';
 
   return (
     <header className="masthead">
       <div className="brand">
-        <div className="brand-mark">AH</div>
+        <div className="brand-mark">{p.brandMark ?? 'AH'}</div>
         <div className="brand-text">
           <div className="brand-name">Apex Hunter</div>
-          <div className="brand-tag">Futures Scanner</div>
+          <div className="brand-tag">{p.brandTag ?? 'Futures Scanner'}</div>
         </div>
       </div>
 
       <div className="stat-ribbon">
         <div className="stat-cell"><div className="stat-lbl">Scanned</div><div className="stat-val acc">{p.scanned || '—'}</div></div>
         <div className="stat-cell"><div className="stat-lbl">Long</div><div className="stat-val long">{p.longCount || '—'}</div></div>
-        <div className="stat-cell"><div className="stat-lbl">Short</div><div className="stat-val short">{p.shortCount || '—'}</div></div>
+        {!p.hideShortStat && (
+          <div className="stat-cell"><div className="stat-lbl">Short</div><div className="stat-val short">{p.shortCount || '—'}</div></div>
+        )}
         <div className="stat-cell"><div className="stat-lbl">Elite</div><div className="stat-val gold">{p.eliteCount || '—'}</div></div>
-        <div className="stat-cell"><div className="stat-lbl">Squeeze</div><div className="stat-val">{p.squeezeCount || '—'}</div></div>
+        <div className="stat-cell"><div className="stat-lbl">{p.fifthStatLabel ?? 'Squeeze'}</div><div className="stat-val">{p.squeezeCount || '—'}</div></div>
       </div>
 
       <div className="mast-right">

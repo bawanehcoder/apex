@@ -15,11 +15,13 @@ interface Props {
   onTrack: (signal: Signal) => void;
   onOpenTrades: () => void;
   advice: Record<string, AdviceEntry>;
+  /** Per-symbol funding/OI history for the sparkline (futures only). */
+  history?: Record<string, Array<{ t: number; fr: number; oi: number }>>;
   onRequestAdvice: (d: Signal, force?: boolean) => Promise<void>;
 }
 
 export function SignalColumn({
-  dir, signals, count, watch, trades, showWatchedSection, onOpen, onToggleWatch, onTrack, onOpenTrades, advice, onRequestAdvice,
+  dir, signals, count, watch, trades, showWatchedSection, onOpen, onToggleWatch, onTrack, onOpenTrades, advice, history, onRequestAdvice,
 }: Props) {
   const title = dir === 'long' ? 'Long Setups' : 'Short Setups';
   const icon = dir === 'long' ? '▲' : '▼';
@@ -43,7 +45,7 @@ export function SignalColumn({
         <div className="empty">
           <div className="empty-icon">{icon}</div>
           <div className="empty-txt">
-            {dir === 'long' ? 'ابدأ المسح لعرض فرص الشراء' : 'ابدأ المسح لعرض فرص البيع'}
+            {dir === 'long' ? 'Start the scan to see long setups' : 'Start the scan to see short setups'}
           </div>
         </div>
       ) : (
@@ -63,6 +65,7 @@ export function SignalColumn({
                   onTrack={onTrack}
                   onOpenTrades={onOpenTrades}
                   advice={advice[d.sym]}
+                  history={history?.[d.sym]}
                   onRequestAdvice={onRequestAdvice}
                 />
               ))}

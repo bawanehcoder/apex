@@ -1,6 +1,7 @@
 import type {
   BinanceTicker,
   CtxEntry,
+  EngineName,
   Engines,
   Kline,
   Signal,
@@ -8,6 +9,7 @@ import type {
   TA,
   Direction,
 } from './types';
+import { mult, type EngineWeightMult } from './weights';
 
 // ── TA helpers ──────────────────────────────────────────────
 
@@ -71,6 +73,8 @@ export function computeTA(kl: Kline[] | undefined | null): TA | null {
 export const ENGINE_WEIGHTS: Record<string, number> = {
   funding: 22, oi: 20, vol: 8, struct: 15, momentum: 12,
   squeeze: 20, divergence: 10, rsi: 12, trend: 10, persist: 8,
+  // Alpha-only
+  liquidity: 18, listing_age: 10, mcap_fdv: 12, vol_expansion: 15,
 };
 
 export const ENGINE_LABELS: Record<string, string> = {
@@ -84,6 +88,11 @@ export const ENGINE_LABELS: Record<string, string> = {
   rsi: 'RSI-14',
   trend: 'Trend (EMA)',
   persist: 'Persistence',
+  // Alpha-only
+  liquidity: 'Liquidity',
+  listing_age: 'Listing Age',
+  mcap_fdv: 'MCap / FDV',
+  vol_expansion: 'Vol Expansion',
 };
 
 export const PERSIST_THRESHOLD = 10;
@@ -97,6 +106,8 @@ export interface ScoreParams {
   ta: TA | null;
   minVolUSD: number;
   ctx: CtxEntry | undefined;
+  /** Optional per-engine multiplier (from Edge Report weight tuning). */
+  weightMult?: EngineWeightMult;
 }
 
 export interface ScoreResult {
@@ -106,7 +117,8 @@ export interface ScoreResult {
 }
 
 export function scoreSymbol(params: ScoreParams): ScoreResult {
-  const { sym, ticker, funding, oiNow, prevOI, ta, minVolUSD, ctx } = params;
+  const { sym, ticker, funding, oiNow, prevOI, ta, minVolUSD, ctx, weightMult } = params;
+  const wm: EngineWeightMult = weightMult ?? {};
 
   const price = parseFloat(ticker.lastPrice);
   const change = parseFloat(ticker.priceChangePercent);
@@ -171,10 +183,10 @@ export function scoreSymbol(params: ScoreParams): ScoreResult {
   // STRUCTURE (15)
   {
     let l = 0, s = 0; const sg: SignalPill[] = [];
-    if (pricePos < 10)      { l = 15; sg.push({ t: 'sig-STRUC', x: 'قاع ٢٤س' }); }
+    if (pricePos < 10)      { l = 15; sg.push({ t: 'sig-STRUC', x: '24h Low' }); }
     else if (pricePos < 20) { l = 10; sg.push({ t: 'sig-STRUC', x: `PP ${pricePos.toFixed(0)}%` }); }
     else if (pricePos < 32) { l = 5; }
-    else if (pricePos > 90) { s = 15; sg.push({ t: 'sig-STRUC', x: 'قمة ٢٤س' }); }
+    else if (pricePos > 90) { s = 15; sg.push({ t: 'sig-STRUC', x: '24h High' }); }
     else if (pricePos > 80) { s = 10; sg.push({ t: 'sig-STRUC', x: `PP ${pricePos.toFixed(0)}%` }); }
     else if (pricePos > 68) { s = 5; }
     engines.struct = { l, s, sg };
@@ -253,13 +265,21 @@ export function scoreSymbol(params: ScoreParams): ScoreResult {
     engines.persist = { l, s, sg };
   }
 
-  // CONFLUENCE
+  // CONFLUENCE — noDirection engines (vol) still show pills but don't
+  // contribute to raw sums, so the confluence multiplier can't amplify
+  // a symmetric volume bonus on both sides.
+  // Each engine's contribution is scaled by its user-tunable weight
+  // multiplier (default 1).
   let rawL = 0, rawS = 0;
   const allSigs: SignalPill[] = [];
-  (Object.values(engines) as import('./types').EngineResult[]).forEach((e) => {
-    rawL += e.l; rawS += e.s;
+  for (const [nameRaw, e] of Object.entries(engines) as Array<[EngineName, import('./types').EngineResult]>) {
+    if (!e.noDirection) {
+      const m = mult(wm, nameRaw);
+      rawL += e.l * m;
+      rawS += e.s * m;
+    }
     allSigs.push(...e.sg);
-  });
+  }
 
   const enginesAgreeL = (Object.values(engines) as import('./types').EngineResult[])
     .filter((e) => e.l > 0 && !e.noDirection).length;
@@ -317,7 +337,7 @@ export function scoreSymbol(params: ScoreParams): ScoreResult {
   return { signal, nextCtx };
 }
 
-// ── Narrative (Arabic) ──────────────────────────────────────
+// ── Narrative ────────────────────────────────────────────────
 
 export function buildNarrative(d: Signal): string {
   const parts: string[] = [];
@@ -325,29 +345,29 @@ export function buildNarrative(d: Signal): string {
 
   if (Math.abs(d.fr) > 0.02) {
     if (d.fr < 0 && isL)
-      parts.push(`Funding سلبي حاد (${d.fr.toFixed(3)}%) — الشورتات تدفع، وقود ضغط احترافي`);
+      parts.push(`Sharp negative funding (${d.fr.toFixed(3)}%) — shorts paying, squeeze fuel`);
     else if (d.fr > 0 && !isL)
-      parts.push(`Funding موجب (${d.fr.toFixed(3)}%) — اللونقات مكدَّسون، ضغط هبوطي مرجَّح`);
+      parts.push(`Positive funding (${d.fr.toFixed(3)}%) — longs crowded, downside pressure likely`);
   }
   if (Math.abs(d.oiChange) > 1.5) {
     if (d.oiChange > 0 && isL && d.change > 0)
-      parts.push(`OI ارتفع ${d.oiChange.toFixed(1)}% مع السعر — مراكز شراء حقيقية`);
+      parts.push(`OI +${d.oiChange.toFixed(1)}% with price — real long positioning`);
     else if (d.oiChange < 0 && isL)
-      parts.push(`OI تراجع ${d.oiChange.toFixed(1)}% — إغلاق شورتات، يدعم الصعود`);
+      parts.push(`OI ${d.oiChange.toFixed(1)}% — shorts covering, supports upside`);
     else if (d.oiChange > 0 && !isL && d.change < 0)
-      parts.push(`OI ارتفع ${d.oiChange.toFixed(1)}% مع الهبوط — شورتات جديدة`);
+      parts.push(`OI +${d.oiChange.toFixed(1)}% as price falls — new shorts stacking`);
   }
   if (d.rsiVal != null) {
-    if (d.rsiVal < 30 && isL) parts.push(`RSI ${d.rsiVal.toFixed(0)} — تشبع بيع`);
-    else if (d.rsiVal > 70 && !isL) parts.push(`RSI ${d.rsiVal.toFixed(0)} — تشبع شراء`);
+    if (d.rsiVal < 30 && isL) parts.push(`RSI ${d.rsiVal.toFixed(0)} — oversold`);
+    else if (d.rsiVal > 70 && !isL) parts.push(`RSI ${d.rsiVal.toFixed(0)} — overbought`);
   }
   if (d.pricePos < 15 && isL)
-    parts.push(`السعر عند ${d.pricePos.toFixed(0)}% من القاع — منطقة سيولة جاهزة`);
+    parts.push(`Price at ${d.pricePos.toFixed(0)}% of range — liquidity zone ready`);
   else if (d.pricePos > 85 && !isL)
-    parts.push(`السعر عند قمة النطاق (${d.pricePos.toFixed(0)}%) — منطقة توزيع`);
-  if (d.contradiction) parts.push(`تحذير — تعارض بين المؤشرات`);
+    parts.push(`Price at range top (${d.pricePos.toFixed(0)}%) — distribution zone`);
+  if (d.contradiction) parts.push(`Warning — indicators diverge`);
 
-  return parts.slice(0, 3).join(' · ') || 'إشارة متسقة من عدة محركات';
+  return parts.slice(0, 3).join(' · ') || 'Consistent signal from multiple engines';
 }
 
 // ── Trade setup (entry / stop / target / R:R) ───────────────
@@ -362,21 +382,33 @@ export interface TradeSetup {
   atrVal: number;
 }
 
-export function computeTradeSetup(d: Signal): TradeSetup {
-  const atrVal = d.atrVal || d.price * 0.015; // fallback: 1.5% of price
-  const stopMult = 1.5;
-  const tpMult = 3.0;
+export interface TradeSetupOptions {
+  /** Stop distance as a percentage of entry price. Defaults to 1 (= 1%). */
+  stopPct?: number;
+  /** Target distance as an R-multiple (1R = stop distance). Defaults to 10. */
+  targetR?: number;
+}
+
+export function computeTradeSetup(d: Signal, opts: TradeSetupOptions = {}): TradeSetup {
+  const stopPct = opts.stopPct ?? 1;
+  const targetR = opts.targetR ?? 10;
   const entry = d.price;
+  // Stop distance is a flat percentage of entry — no longer ATR-scaled.
+  const stopDist = entry * (stopPct / 100);
+  const targetDist = stopDist * targetR;
   let stop: number, target: number;
   if (d.dir === 'long') {
-    stop = entry - atrVal * stopMult;
-    target = entry + atrVal * tpMult;
+    stop = entry - stopDist;
+    target = entry + targetDist;
   } else {
-    stop = entry + atrVal * stopMult;
-    target = entry - atrVal * tpMult;
+    stop = entry + stopDist;
+    target = entry - targetDist;
   }
   const risk = Math.abs(entry - stop);
   const reward = Math.abs(target - entry);
   const rr = risk > 0 ? reward / risk : 0;
+  // atrVal kept in the returned shape for display/backwards compat, but no
+  // longer drives stop distance.
+  const atrVal = d.atrVal || 0;
   return { entry, stop, target, risk, reward, rr, atrVal };
 }

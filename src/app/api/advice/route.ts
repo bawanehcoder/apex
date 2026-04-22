@@ -19,6 +19,14 @@ interface AdviceRequest {
   rsi: number | null;
   volumeM: number;
   signals: string[];
+  // Alpha-spot extras (all optional — futures clients omit them)
+  source?: 'futures' | 'alpha';
+  tokenName?: string;
+  liquidityM?: number;
+  mcapM?: number;
+  fdvM?: number;
+  listingAgeDays?: number;
+  volExpansion?: number;
 }
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -33,27 +41,48 @@ function cacheKey(r: AdviceRequest): string {
   return `${r.sym}|${r.dir}|${scoreBucket}|${r.tier}`;
 }
 
-const SYSTEM_PROMPT = `أنت محلل كمي محترف للعقود الآجلة في كريبتو، تتحدث مع متداول متمرّس. أخرج تحليلاً عربياً موجزاً (٣-٤ جمل قصيرة فقط، دون تحذيرات قانونية ولا إيموجي). غطِّ:
-1) التحيّز الأولي وأقوى مبرّرين له من البيانات.
-2) التأكيد الذي يجب الانتظار له قبل الدخول (حركة سعرية محددة أو تحوّل مؤشر).
-3) أهم عامل قد يُبطل الفكرة (مستوى كسر أو تحوّل Funding/OI).
-كن حازماً مباشراً، لا تتحفّظ. لا تستخدم كلمات إنجليزية باستثناء أسماء المؤشرات.`;
+const SYSTEM_PROMPT_FUTURES = `You are a professional quantitative analyst for crypto perpetual futures, speaking to an experienced trader. Output a concise English analysis (3–4 short sentences only, no legal disclaimers, no emoji). Cover:
+1) Directional bias and the two strongest data points supporting it.
+2) The confirmation to wait for before entry (specific price action or indicator flip).
+3) The single most important invalidation (break level or Funding/OI shift).
+Be direct and decisive. Avoid hedging language.`;
+
+const SYSTEM_PROMPT_ALPHA = `You are a quantitative analyst for the Binance Alpha market (recently discovered tokens, thin-to-medium liquidity, elevated risk). Output a concise English analysis (3–4 short sentences, no legal disclaimers, no emoji). Cover:
+1) Directional bias (long/short) and the two strongest data points — emphasise liquidity, MCap/FDV ratio, and listing age.
+2) What to wait for before entry (volume breakout or trend confirmation).
+3) The biggest risk (thin liquidity, high FDV, supply unlock, volume collapse).
+Be direct and decisive.`;
+
+function displayName(r: AdviceRequest): string {
+  if (r.source === 'alpha') return r.tokenName || r.sym;
+  return r.sym.replace('USDT', '');
+}
 
 function buildUserPrompt(r: AdviceRequest): string {
-  const sym = r.sym.replace('USDT', '');
-  const dirTxt = r.dir === 'long' ? 'صاعد (LONG)' : 'هابط (SHORT)';
+  const sym = displayName(r);
+  const dirTxt = r.dir === 'long' ? 'LONG' : 'SHORT';
+  const quote = r.source === 'alpha' ? ' (Binance Alpha)' : '/USDT';
   const lines = [
-    `رمز: ${sym}/USDT`,
-    `الإعداد: ${dirTxt} · درجة ${r.score}/100 (${r.tier})`,
-    `السعر الحالي: $${r.price}`,
-    `تغيير ٢٤س: ${r.change.toFixed(2)}%`,
-    `Funding Rate: ${r.fr.toFixed(4)}%`,
-    `OI Change: ${r.oiChange.toFixed(2)}%`,
-    `موقع السعر في نطاق ٢٤س: ${r.pricePos.toFixed(0)}%`,
+    `Symbol: ${sym}${quote}`,
+    `Setup: ${dirTxt} · score ${r.score}/100 (${r.tier})`,
+    `Price: $${r.price}`,
+    `24h change: ${r.change.toFixed(2)}%`,
   ];
+  if (r.source === 'alpha') {
+    if (r.liquidityM != null) lines.push(`Liquidity: $${r.liquidityM.toFixed(2)}M`);
+    if (r.mcapM != null && r.fdvM != null && r.fdvM > 0) {
+      lines.push(`MCap: $${r.mcapM.toFixed(1)}M · FDV: $${r.fdvM.toFixed(1)}M · ratio ${((r.mcapM / r.fdvM) * 100).toFixed(0)}%`);
+    }
+    if (r.listingAgeDays != null) lines.push(`Listing age: ${r.listingAgeDays.toFixed(1)} days`);
+    if (r.volExpansion != null) lines.push(`Volume expansion vs 20-bar: ×${r.volExpansion.toFixed(2)}`);
+  } else {
+    lines.push(`Funding Rate: ${r.fr.toFixed(4)}%`);
+    lines.push(`OI Change: ${r.oiChange.toFixed(2)}%`);
+  }
+  lines.push(`Price position in 24h range: ${r.pricePos.toFixed(0)}%`);
   if (r.rsi != null) lines.push(`RSI (15m): ${r.rsi.toFixed(0)}`);
-  lines.push(`حجم التداول ٢٤س: $${r.volumeM.toFixed(1)}M`);
-  if (r.signals.length) lines.push(`الإشارات النشطة: ${r.signals.join('، ')}`);
+  lines.push(`24h volume: $${r.volumeM.toFixed(1)}M`);
+  if (r.signals.length) lines.push(`Active signals: ${r.signals.join(', ')}`);
   return lines.join('\n');
 }
 
@@ -64,6 +93,7 @@ function validate(body: unknown): AdviceRequest | null {
   if (b.dir !== 'long' && b.dir !== 'short') return null;
   if (typeof b.score !== 'number') return null;
   if (b.tier !== 'GOD' && b.tier !== 'ELITE' && b.tier !== 'GOOD') return null;
+  if (b.source != null && b.source !== 'futures' && b.source !== 'alpha') return null;
   return body as AdviceRequest;
 }
 
@@ -98,6 +128,7 @@ export async function POST(req: NextRequest) {
   const timer = setTimeout(() => ac.abort(), REQUEST_TIMEOUT_MS);
 
   try {
+    const systemPrompt = body.source === 'alpha' ? SYSTEM_PROMPT_ALPHA : SYSTEM_PROMPT_FUTURES;
     const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -107,7 +138,7 @@ export async function POST(req: NextRequest) {
       body: JSON.stringify({
         model: MODEL,
         messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'system', content: systemPrompt },
           { role: 'user', content: buildUserPrompt(body) },
         ],
         temperature: 0.4,

@@ -13,6 +13,13 @@ export interface AdvicePayload {
   rsi: number | null;
   volumeM: number;
   signals: string[];
+  source?: 'futures' | 'alpha';
+  tokenName?: string;
+  liquidityM?: number;
+  mcapM?: number;
+  fdvM?: number;
+  listingAgeDays?: number;
+  volExpansion?: number;
 }
 
 export interface AdviceResponse {
@@ -30,7 +37,7 @@ export interface AdviceErrorBody {
 export function signalToPayload(d: Signal): AdvicePayload {
   // Dedupe pill texts and cap — keeps the prompt short
   const unique = [...new Set(d.signals.map((s) => s.x))].slice(0, 8);
-  return {
+  const base: AdvicePayload = {
     sym: d.sym,
     dir: d.dir,
     score: d.score,
@@ -44,6 +51,18 @@ export function signalToPayload(d: Signal): AdvicePayload {
     volumeM: d.vol24 / 1e6,
     signals: unique,
   };
+  if (d.source === 'alpha') {
+    base.source = 'alpha';
+    if (d.tokenName) base.tokenName = d.tokenName;
+    if (d.liquidity != null) base.liquidityM = d.liquidity / 1e6;
+    if (d.mcap != null) base.mcapM = d.mcap / 1e6;
+    if (d.fdv != null) base.fdvM = d.fdv / 1e6;
+    if (d.listingTime) {
+      base.listingAgeDays = (Date.now() - d.listingTime) / (24 * 60 * 60 * 1000);
+    }
+    if (d.volExpansion != null) base.volExpansion = d.volExpansion;
+  }
+  return base;
 }
 
 export async function fetchAdvice(payload: AdvicePayload): Promise<AdviceResponse> {
